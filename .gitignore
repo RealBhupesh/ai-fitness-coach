@@ -51,6 +51,8 @@ next-env.d.ts
 /reports/
 /playwright-report/
 /test-results/
+/.playwright-mcp/
+/local.db*
 __pycache__/
 *.pyc
 
