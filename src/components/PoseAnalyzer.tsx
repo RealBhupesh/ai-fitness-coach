@@ -22,6 +22,11 @@ import { useCameraRuntime } from "@/hooks/useCameraRuntime";
 import { usePostureModel } from "@/hooks/usePostureModel";
 import { useWorkoutPersistence } from "@/hooks/useWorkoutPersistence";
 import { SessionSaveStatus } from "@/components/coach/SessionSaveStatus";
+import { SetAnalysisPanel } from "@/components/coach/SetAnalysisPanel";
+import { SetAnalysisSummary } from "@/components/coach/SetAnalysisSummary";
+import { isMeasuredExercise } from "@/lib/analysis/checks";
+import { createSetAnalyzer, type SetAnalyzer } from "@/lib/analysis/measure";
+import type { LiveSetSnapshot, RepMeasurement, SetAnalysis } from "@/lib/analysis/types";
 import { useUserProfile } from "@/hooks/useUserProfile";
 import { cn } from "@/lib/utils";
 import { evaluateConfidence } from "@/lib/pose/confidence";
@@ -325,6 +330,7 @@ function scorecardLabels(exerciseId: ExerciseId) {
 }
 
 const CURL_MEMORY_KEY = "fitness-coach:last-curl-memory";
+const SET_HEIGHT_STORAGE_KEY = "fitcoach_height_cm";
 
 function statusTone(status: CurlRepScorecard["status"] | "ready" | "blocked") {
   if (status === "pass" || status === "ready") return "bg-emerald-500/15 text-emerald-300";
@@ -453,10 +459,18 @@ export default function PoseAnalyzer({ mode = "workout" }: Props) {
   const calibrationHoldFramesRef = useRef(0);
   const savingRef = useRef(false);
   const pipDragRef = useRef<{ sx: number; sy: number; px: number; py: number } | null>(null);
+  const setAnalyzerRef = useRef<{ key: string; analyzer: SetAnalyzer } | null>(null);
+  const setHeightRef = useRef<number | null>(null);
+  const clockOffsetRef = useRef(0);
+  const lastSnapshotAtRef = useRef(0);
 
   const [cameraProfileLabel, setCameraProfileLabel] = useState(getCameraProfile("desktop_hq").label);
   const [cameraOn, setCameraOn] = useState(false);
   const [running, setRunning] = useState(false);
+  const [manualHeightCm, setManualHeightCm] = useState<number | null>(null);
+  const [setSnapshot, setSetSnapshot] = useState<LiveSetSnapshot | null>(null);
+  const [lastMeasuredRep, setLastMeasuredRep] = useState<RepMeasurement | null>(null);
+  const [setAnalysisResult, setSetAnalysisResult] = useState<SetAnalysis | null>(null);
   const [loading, setLoading] = useState(false);
   const [mirror, setMirror] = useState(true);
   const [fps, setFps] = useState(0);
@@ -693,6 +707,11 @@ export default function PoseAnalyzer({ mode = "workout" }: Props) {
     setStreakCount(0);
     setReplayFrameIndex(0);
     landmarksHistoryRef.current = [];
+    setAnalyzerRef.current?.analyzer.reset();
+    lastSnapshotAtRef.current = 0;
+    setSetSnapshot(null);
+    setLastMeasuredRep(null);
+    setSetAnalysisResult(null);
   };
 
   const onPipPointerDown = (event: React.PointerEvent) => {
@@ -714,6 +733,15 @@ export default function PoseAnalyzer({ mode = "workout" }: Props) {
     if (!phaseUpdate.repCompleted || now - lastRepAtRef.current < 450) return;
     lastRepAtRef.current = now;
     repsRef.current += 1;
+    const measuredRep = setAnalyzerRef.current?.analyzer.completeRep({
+      repNumber: repsRef.current,
+      startMs: previousPhaseState.cycleStartedAt - clockOffsetRef.current,
+      endMs: now - clockOffsetRef.current,
+    });
+    if (setAnalyzerRef.current) {
+      setLastMeasuredRep(measuredRep ?? null);
+      setSetAnalysisResult(setAnalyzerRef.current.analyzer.analysis());
+    }
     const durationMs = Math.max(0, now - previousPhaseState.cycleStartedAt);
     const curlRepFrames =
       exerciseIdRef.current === "bicep_curl"
@@ -979,6 +1007,25 @@ export default function PoseAnalyzer({ mode = "workout" }: Props) {
       postureModel.reset();
     }
     trackingFrameRef.current = trackingFrame;
+    if (isMeasuredExercise(currentId)) {
+      const heightCm = setHeightRef.current;
+      const key = `${currentId}|${heightCm ?? "none"}`;
+      if (setAnalyzerRef.current?.key !== key) {
+        setAnalyzerRef.current = { key, analyzer: createSetAnalyzer({ exerciseId: currentId, heightCm, aspectRatio: trackingFrame.imageAspectRatio ?? 16 / 9 }) };
+      }
+      clockOffsetRef.current = Date.now() - trackingFrame.timestampMs;
+      const liveSnapshot = setAnalyzerRef.current.analyzer.push({
+        timestampMs: trackingFrame.timestampMs,
+        landmarks: trackingFrame.smoothedLandmarks,
+        confidence: trackingFrame.trackingConfidence,
+      });
+      if (runningRef.current && trackingFrame.timestampMs - lastSnapshotAtRef.current >= 125) {
+        lastSnapshotAtRef.current = trackingFrame.timestampMs;
+        setSetSnapshot(liveSnapshot);
+      }
+    } else {
+      setAnalyzerRef.current = null;
+    }
     setFps(Math.round(trackingFrame.fps));
     const gate = evaluateConfidence(trackingFrame, currentId);
     setConfidence(gate);
@@ -1475,7 +1522,32 @@ export default function PoseAnalyzer({ mode = "workout" }: Props) {
     curlRepScorecardsRef.current = [];
     setCalibrationHoldProgress(0);
     calibrationHoldFramesRef.current = 0;
+    setAnalyzerRef.current = null;
+    setSetSnapshot(null);
+    setLastMeasuredRep(null);
+    setSetAnalysisResult(null);
   }, [curlDemoActive, exercise, exerciseId]);
+
+  const profileHeightCm = typeof profile?.heightCm === "number" && profile.heightCm > 0 ? profile.heightCm : null;
+  const setHeightCm = profileHeightCm ?? manualHeightCm;
+  useEffect(() => {
+    setHeightRef.current = setHeightCm;
+  }, [setHeightCm]);
+
+  useEffect(() => {
+    try {
+      const stored = Number(window.localStorage.getItem(SET_HEIGHT_STORAGE_KEY));
+      if (Number.isFinite(stored) && stored >= 100 && stored <= 230) setManualHeightCm(stored);
+    } catch {}
+  }, []);
+
+  const changeManualHeight = (heightCm: number | null) => {
+    setManualHeightCm(heightCm);
+    try {
+      if (heightCm === null) window.localStorage.removeItem(SET_HEIGHT_STORAGE_KEY);
+      else window.localStorage.setItem(SET_HEIGHT_STORAGE_KEY, String(heightCm));
+    } catch {}
+  };
 
   useEffect(() => {
     profileRef.current = profile;
@@ -1959,6 +2031,19 @@ export default function PoseAnalyzer({ mode = "workout" }: Props) {
             onEnableCamera={startCamera}
             onStartSession={startSession}
             onDemoFallback={activateDemoFallback}
+          />
+        </div>
+      ) : null}
+
+      {running && isMeasuredExercise(exerciseId) ? (
+        <div className="pointer-events-none absolute left-3 top-3 z-20">
+          <SetAnalysisPanel
+            exerciseId={exerciseId}
+            snapshot={setSnapshot}
+            lastRep={lastMeasuredRep}
+            heightCm={setHeightCm}
+            heightFromProfile={profileHeightCm !== null}
+            onHeightChange={changeManualHeight}
           />
         </div>
       ) : null}
@@ -2684,6 +2769,10 @@ export default function PoseAnalyzer({ mode = "workout" }: Props) {
                 </CardHeader>
                 <CardContent className="space-y-4">
                   {summary ? <p className="text-sm leading-6 text-zinc-200">{summary}</p> : null}
+                  <SetAnalysisSummary analysis={setAnalysisResult} />
+                  {!isMeasuredExercise(exerciseId) ? (
+                    <p className="text-xs text-zinc-500">Rep measurement is not defined for this movement, so no travel, speed or angle table is shown.</p>
+                  ) : null}
                   <div className="grid gap-3 md:grid-cols-2">
                     <div className="rounded-2xl border border-emerald-500/25 bg-emerald-500/10 p-4">
                       <p className="text-xs uppercase tracking-[0.24em] text-emerald-200/70">What improved</p>
