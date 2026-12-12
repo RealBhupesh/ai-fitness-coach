@@ -5,6 +5,7 @@ import { Card, CardContent, CardHeader } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
 import type { LiveSetSnapshot, MeasuredExerciseId, RepMeasurement } from "@/lib/analysis/types";
+import { useEffect, useRef, useState } from "react";
 
 type SetAnalysisPanelProps = {
   exerciseId: MeasuredExerciseId;
@@ -28,6 +29,15 @@ const inches = (value: number | null | undefined) => (value === null || value ==
 const speed = (value: number | null | undefined) => (value === null || value === undefined ? "--" : `${value.toFixed(1)} in/s`);
 const degrees = (value: number | null | undefined) => (value === null || value === undefined ? "--" : `${Math.round(value)}°`);
 
+export function heightCmToText(heightCm: number | null): string {
+  return heightCm === null ? "" : String(heightCm);
+}
+
+export function heightTextToCm(raw: string): number | null {
+  const value = raw.trim() === "" ? null : Number(raw);
+  return value !== null && Number.isFinite(value) && value >= 100 && value <= 230 ? value : null;
+}
+
 function Stat({ label, value }: { label: string; value: string }) {
   return (
     <div className="flex items-baseline justify-between gap-2">
@@ -38,6 +48,16 @@ function Stat({ label, value }: { label: string; value: string }) {
 }
 
 export function SetAnalysisPanel({ exerciseId, snapshot, lastRep, heightCm, heightFromProfile, onHeightChange, className }: SetAnalysisPanelProps) {
+  const [heightText, setHeightText] = useState(heightCmToText(heightCm));
+  const lastHeightChangeRef = useRef<number | null | undefined>(undefined);
+  useEffect(() => {
+    if (lastHeightChangeRef.current === heightCm) {
+      lastHeightChangeRef.current = undefined;
+      return;
+    }
+    lastHeightChangeRef.current = undefined;
+    setHeightText(heightCmToText(heightCm));
+  }, [heightCm]);
   const usesKnee = exerciseId === "squat" || exerciseId === "lunge";
   const needsHeight = heightCm === null;
   const faultIsReal = lastRep?.biggestFault && lastRep.failedChecks.includes(lastRep.biggestFault.key);
@@ -61,10 +81,13 @@ export function SetAnalysisPanel({ exerciseId, snapshot, lastRep, heightCm, heig
               max={230}
               aria-label="Your height in centimetres"
               placeholder="height"
-              defaultValue={heightCm ?? ""}
+              value={heightText}
               onChange={event => {
-                const next = Number(event.target.value);
-                onHeightChange(Number.isFinite(next) && next >= 100 && next <= 230 ? next : null);
+                const raw = event.target.value;
+                setHeightText(raw);
+                const validHeight = heightTextToCm(raw);
+                lastHeightChangeRef.current = validHeight;
+                onHeightChange(validHeight);
               }}
               className="h-7 w-16 border-zinc-700 bg-zinc-900 px-2 text-xs text-zinc-100"
             />

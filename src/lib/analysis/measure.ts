@@ -68,12 +68,21 @@ function shouldUseWristMidpoint(exerciseId: MeasuredExerciseId, samples: Analysi
 
 type LoadSample = { timestampMs: number; lms: Landmark[]; load: Point };
 
-function loadSeries(exerciseId: MeasuredExerciseId, samples: AnalysisSample[]): { series: LoadSample[]; usedWrists: boolean } {
+function loadSeries(exerciseId: MeasuredExerciseId, samples: AnalysisSample[], defaultAspectRatio: number, cache: WeakMap<AnalysisSample, Landmark[]>): { series: LoadSample[]; usedWrists: boolean } {
   const usedWrists = shouldUseWristMidpoint(exerciseId, samples);
   const series: LoadSample[] = [];
   for (const sample of samples) {
-    const load = loadPointOf(sample.landmarks, usedWrists);
-    if (load) series.push({ timestampMs: sample.timestampMs, lms: sample.landmarks, load });
+    const ratio = Number.isFinite(sample.aspectRatio) && (sample.aspectRatio ?? 0) > 0 ? sample.aspectRatio! : defaultAspectRatio;
+    let landmarks = cache.get(sample);
+    if (!landmarks) {
+      landmarks = toIsotropic(sample.landmarks, ratio);
+      cache.set(sample, landmarks);
+    }
+    const load = loadPointOf(landmarks, usedWrists);
+    if (load) {
+      // Center each sample in its own frame so aspect-ratio changes do not appear as drift.
+      series.push({ timestampMs: sample.timestampMs, lms: landmarks, load: { ...load, x: load.x - 0.5 * ratio } });
+    }
   }
   return { series, usedWrists };
 }
@@ -202,6 +211,7 @@ export function createSetAnalyzer(options: SetAnalyzerOptions) {
   const heightCm = typeof options.heightCm === "number" && Number.isFinite(options.heightCm) && options.heightCm > 0 ? options.heightCm : null;
 
   let buffer: AnalysisSample[] = [];
+  const isotropicCache = new WeakMap<AnalysisSample, Landmark[]>();
   let reps: RepMeasurement[] = [];
   let repsSeen = 0;
   let bestGap = 0;
@@ -229,7 +239,16 @@ export function createSetAnalyzer(options: SetAnalyzerOptions) {
   };
 
   const buildSnapshot = (): LiveSetSnapshot => {
-    const latest = buffer[buffer.length - 1];
+    const latestSample = buffer[buffer.length - 1];
+    let latestLandmarks: Landmark[] | undefined;
+    if (latestSample) {
+      latestLandmarks = isotropicCache.get(latestSample);
+      if (!latestLandmarks) {
+        latestLandmarks = toIsotropic(latestSample.landmarks, latestSample.aspectRatio ?? aspectRatio);
+        isotropicCache.set(latestSample, latestLandmarks);
+      }
+    }
+    const latest = latestSample && latestLandmarks ? { ...latestSample, landmarks: latestLandmarks } : undefined;
     const scale = inchesPerUnit();
     const lastRep = reps[reps.length - 1];
     const base = {
@@ -245,7 +264,7 @@ export function createSetAnalyzer(options: SetAnalyzerOptions) {
       };
     }
     const since = buffer.filter(sample => repStartMs === null || sample.timestampMs >= repStartMs);
-    const { series } = loadSeries(exerciseId, since);
+    const { series } = loadSeries(exerciseId, since, aspectRatio, isotropicCache);
     const speeds = smoothedVerticalSpeed(series);
     const lastSpeed = speeds.length >= 3 ? speeds[speeds.length - 1] : null;
     const phase: LiveSetSnapshot["phase"] = lastSpeed === null ? "unknown" : lastSpeed > HOLD_SPEED ? "up" : lastSpeed < -HOLD_SPEED ? "down" : "hold";
@@ -270,13 +289,14 @@ export function createSetAnalyzer(options: SetAnalyzerOptions) {
   };
 
   const push = (sample: AnalysisSample): LiveSetSnapshot => {
-    const landmarks = toIsotropic(sample.landmarks, aspectRatio);
-    buffer.push({ ...sample, landmarks });
+    const sampleAspectRatio = Number.isFinite(sample.aspectRatio) && (sample.aspectRatio ?? 0) > 0 ? sample.aspectRatio : aspectRatio;
+    const storedSample = { ...sample, aspectRatio: sampleAspectRatio };
+    buffer.push(storedSample);
     firstTimestampMs ??= sample.timestampMs;
     repStartMs ??= sample.timestampMs;
     const cutoff = sample.timestampMs - BUFFER_MS;
     if (buffer[0].timestampMs < cutoff) buffer = buffer.filter(item => item.timestampMs >= cutoff);
-    trackScale(landmarks);
+    trackScale(sample.landmarks);
     return buildSnapshot();
   };
 
@@ -285,7 +305,7 @@ export function createSetAnalyzer(options: SetAnalyzerOptions) {
     repStartMs = window.endMs;
     const samples = buffer.filter(sample => sample.timestampMs >= window.startMs && sample.timestampMs <= window.endMs);
     if (samples.length < MIN_REP_SAMPLES) return null;
-    const { series } = loadSeries(exerciseId, samples);
+    const { series } = loadSeries(exerciseId, samples, aspectRatio, isotropicCache);
     if (series.length < MIN_REP_SAMPLES) return null;
 
     const { low, high } = pickLowHigh(series);

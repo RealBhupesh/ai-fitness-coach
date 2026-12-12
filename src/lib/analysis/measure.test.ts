@@ -119,6 +119,36 @@ describe("rep measurement with a known height", () => {
   });
 });
 
+describe("per-sample aspect ratio", () => {
+  function measureDrift(sampleAspectRatio: number | undefined | ((index: number, count: number) => number | undefined), fallbackRatio: number) {
+    const analyzer = createSetAnalyzer({ exerciseId: "squat", heightCm: HEIGHT_CM, aspectRatio: fallbackRatio });
+    const { samples, endMs } = repSamples(0, 2);
+    samples.forEach((sample, index) => {
+      const progress = index / (samples.length - 1);
+      const horizontalInches = 4 * progress;
+      const currentAspectRatio = typeof sampleAspectRatio === "function" ? sampleAspectRatio(index, samples.length) : sampleAspectRatio;
+      const ratio = currentAspectRatio ?? fallbackRatio;
+      const centerX = 0.5 + (horizontalInches / INCHES_PER_UNIT) / ratio;
+      const landmarks = sample.landmarks.map(point => ({ ...point }));
+      landmarks[15].x = centerX;
+      landmarks[16].x = centerX;
+      analyzer.push({ ...sample, landmarks, ...(currentAspectRatio === undefined ? {} : { aspectRatio: currentAspectRatio }) });
+    });
+    return analyzer.completeRep({ repNumber: 1, startMs: 0, endMs })!.horizontalDriftIn;
+  }
+
+  it("converts horizontal offsets consistently when aspect ratio changes mid-rep", () => {
+    const constantRatio = measureDrift(16 / 9, 16 / 9);
+    const changingRatio = measureDrift((index, count) => index < (count - 1) / 2 ? 16 / 9 : 1, 16 / 9);
+    expect(constantRatio).toBeCloseTo(2, 4);
+    expect(changingRatio).toBeCloseTo(constantRatio!, 4);
+  });
+
+  it("uses the analyzer aspect ratio when a sample has no ratio", () => {
+    expect(measureDrift(undefined, 16 / 9)).toBeCloseTo(2, 4);
+  });
+});
+
 describe("speed loss needs two reps", () => {
   it("is null with a single rep", () => {
     const analyzer = createSetAnalyzer({ exerciseId: "squat", heightCm: HEIGHT_CM, aspectRatio: 16 / 9 });

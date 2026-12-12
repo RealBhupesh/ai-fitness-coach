@@ -26,6 +26,7 @@ import { SetAnalysisPanel } from "@/components/coach/SetAnalysisPanel";
 import { SetAnalysisSummary } from "@/components/coach/SetAnalysisSummary";
 import { isMeasuredExercise } from "@/lib/analysis/checks";
 import { createSetAnalyzer, type SetAnalyzer } from "@/lib/analysis/measure";
+import { wallClockToFrameTime, type ClockPair } from "@/lib/analysis/clock";
 import type { LiveSetSnapshot, RepMeasurement, SetAnalysis } from "@/lib/analysis/types";
 import { useUserProfile } from "@/hooks/useUserProfile";
 import { cn } from "@/lib/utils";
@@ -461,7 +462,7 @@ export default function PoseAnalyzer({ mode = "workout" }: Props) {
   const pipDragRef = useRef<{ sx: number; sy: number; px: number; py: number } | null>(null);
   const setAnalyzerRef = useRef<{ key: string; analyzer: SetAnalyzer } | null>(null);
   const setHeightRef = useRef<number | null>(null);
-  const clockOffsetRef = useRef(0);
+  const clockPairsRef = useRef<ClockPair[]>([]);
   const lastSnapshotAtRef = useRef(0);
 
   const [cameraProfileLabel, setCameraProfileLabel] = useState(getCameraProfile("desktop_hq").label);
@@ -735,8 +736,8 @@ export default function PoseAnalyzer({ mode = "workout" }: Props) {
     repsRef.current += 1;
     const measuredRep = setAnalyzerRef.current?.analyzer.completeRep({
       repNumber: repsRef.current,
-      startMs: previousPhaseState.cycleStartedAt - clockOffsetRef.current,
-      endMs: now - clockOffsetRef.current,
+      startMs: wallClockToFrameTime(clockPairsRef.current, previousPhaseState.cycleStartedAt) ?? now,
+      endMs: wallClockToFrameTime(clockPairsRef.current, now) ?? now,
     });
     if (setAnalyzerRef.current) {
       setLastMeasuredRep(measuredRep ?? null);
@@ -1013,11 +1014,15 @@ export default function PoseAnalyzer({ mode = "workout" }: Props) {
       if (setAnalyzerRef.current?.key !== key) {
         setAnalyzerRef.current = { key, analyzer: createSetAnalyzer({ exerciseId: currentId, heightCm, aspectRatio: trackingFrame.imageAspectRatio ?? 16 / 9 }) };
       }
-      clockOffsetRef.current = Date.now() - trackingFrame.timestampMs;
+      const wallClockMs = Date.now();
+      clockPairsRef.current.push({ wallClockMs, frameTimestampMs: trackingFrame.timestampMs });
+      const clockCutoff = wallClockMs - 30_000;
+      clockPairsRef.current = clockPairsRef.current.filter(pair => pair.wallClockMs >= clockCutoff);
       const liveSnapshot = setAnalyzerRef.current.analyzer.push({
         timestampMs: trackingFrame.timestampMs,
         landmarks: trackingFrame.smoothedLandmarks,
         confidence: trackingFrame.trackingConfidence,
+        aspectRatio: trackingFrame.imageAspectRatio ?? 16 / 9,
       });
       if (runningRef.current && trackingFrame.timestampMs - lastSnapshotAtRef.current >= 125) {
         lastSnapshotAtRef.current = trackingFrame.timestampMs;

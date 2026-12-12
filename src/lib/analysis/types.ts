@@ -2,7 +2,7 @@ import type { ExerciseId, Landmark } from "@/lib/pose/types";
 
 export type MeasuredExerciseId = "squat" | "bicep_curl" | "pushup" | "lunge";
 
-export type AnalysisSample = { timestampMs: number; landmarks: Landmark[]; confidence?: number };
+export type AnalysisSample = { timestampMs: number; landmarks: Landmark[]; confidence?: number; aspectRatio?: number };
 
 export type FormCheck = {
   key: string;
