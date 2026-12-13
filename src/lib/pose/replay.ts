@@ -61,6 +61,7 @@ export function runReplayFixture(fixture: ReplayFixture): ReplayResult {
     const confidence = evaluateConfidence(trackingFrame, fixture.exerciseId);
     const shouldPause = confidence.pauseTracking || !confidence.ready || confidence.avgVisibility < 0.55;
     if (shouldPause) {
+      trackerState = createPhaseTrackerState(frame.timestampMs);
       pauseFrames += 1;
       recordTelemetry(sessionBuffer, {
         timestampMs: frame.timestampMs,

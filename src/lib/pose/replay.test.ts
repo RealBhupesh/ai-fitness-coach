@@ -86,6 +86,64 @@ describe("replay harness", () => {
     expect(result.sessionAnalysis.frameQualityStats.partial_body + result.sessionAnalysis.frameQualityStats.camera_lost + result.sessionAnalysis.frameQualityStats.occluded).toBeGreaterThan(0);
   });
 
+  const visible = { visibility: 0.99, brightness: 80, fps: 24 };
+  it.each([
+    { name: "occlusion", camera: { ...visible, visibility: 0.2 } },
+    { name: "low light", camera: { ...visible, brightness: 25 } },
+    { name: "low frame rate", camera: { ...visible, fps: 10 } },
+  ])("counts only the recovered squat after $name", ({ camera }) => {
+    const standing = Array.from({ length: 8 }, () => 170);
+
+    for (const frameIntervalMs of [111.2, 140, 178.6]) {
+      for (const framesPerPhase of [6, 8, 10]) {
+        const squat = [118, 98, 168].flatMap((angle) => Array.from({ length: framesPerPhase }, () => angle));
+        const pausedSquatStart = standing.length * 2;
+        const pausedSquatEnd = pausedSquatStart + squat.length;
+        const recoveredSquatStart = pausedSquatEnd + standing.length;
+        const frames = [...standing, ...standing, ...squat, ...standing, ...squat].map((angle, index) => {
+          const { visibility, brightness, fps } = index >= standing.length && index < pausedSquatEnd ? camera : visible;
+          return {
+            timestampMs: index * frameIntervalMs,
+            landmarks: buildSquatLandmarks(angle, visibility),
+            brightness,
+            fps,
+          };
+        });
+
+        const result = runReplayFixture({ exerciseId: "squat", frames });
+        const pauses = result.sessionAnalysis.telemetry.filter(({ type }) => type === "low_confidence_pause");
+        const reps = result.sessionAnalysis.telemetry.filter(({ type }) => type === "rep_counted");
+        const pausedMotionTimes = frames.slice(pausedSquatStart, pausedSquatEnd).map(({ timestampMs }) => Math.round(timestampMs));
+        const trace = `${frameIntervalMs} ms between samples, ${framesPerPhase} samples per phase`;
+
+        expect(pauses.map(({ timestampMs }) => timestampMs), trace).toEqual(expect.arrayContaining(pausedMotionTimes));
+        expect(result.repCount, trace).toBe(1);
+        expect(reps, trace).toHaveLength(1);
+        expect(reps[0].timestampMs, trace).toBeGreaterThanOrEqual(Math.round(frames[recoveredSquatStart].timestampMs));
+      }
+    }
+  });
+
+  it.each([111.2, 140, 178.6])("requires a fresh squat load after tracking loss at %f ms intervals", (frameIntervalMs) => {
+    const hold = (angle: number) => Array.from({ length: 8 }, () => angle);
+    const standing = hold(170);
+    const loaded = [...standing, ...hold(118), ...hold(98)];
+    const recovered = [...loaded, ...standing, ...standing];
+    const nextSquat = [...hold(118), ...hold(98), ...hold(168)];
+    const frames = [...recovered, ...nextSquat].map((angle, index) => ({
+      timestampMs: index * frameIntervalMs,
+      landmarks: buildSquatLandmarks(angle),
+      brightness: index >= loaded.length && index < loaded.length + standing.length ? 25 : 80,
+    }));
+
+    const interrupted = runReplayFixture({ exerciseId: "squat", frames: frames.slice(0, recovered.length) });
+    expect(interrupted.pauseFrames).toBe(standing.length);
+    expect(interrupted.repCount).toBe(0);
+
+    const completed = runReplayFixture({ exerciseId: "squat", frames });
+    expect(completed.repCount).toBe(1);
+  });
+
   it("emits stable bicep curl cues from deterministic metric evidence", () => {
     const frames = Array.from({ length: 10 }, (_, index) => ({
       timestampMs: index * 140,

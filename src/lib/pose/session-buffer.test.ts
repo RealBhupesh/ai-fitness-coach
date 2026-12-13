@@ -84,4 +84,53 @@ describe("session analysis buffer", () => {
     expect(buffer.phaseHistory[1].timestampMs).toBe(25);
   });
 
+  it.each(["camera", "session"])("persists generated evidence from the %s clock", (clock) => {
+    const offsets = [0, 0.2, 0.49, 0.5, 0.56, 0.99];
+    const phases = ["top", "top", "lowering", "bottom", "bottom", "rising"];
+    const qualities: TrackingFrame["frameQuality"][] = [
+      "ready", "partial_body", "wrong_angle", "low_light", "motion_blur", "occluded", "camera_lost", "low_fps",
+    ];
+    const samples = [-16, 0, 25, 1234, 3_600_000]
+      .flatMap((base) => offsets.map((offset) => base + offset))
+      .map((timestampMs, index) => ({
+        timestampMs,
+        roundedMs: Math.max(0, Math.round(timestampMs)),
+        phase: phases[index % phases.length],
+        frameQuality: qualities[index % qualities.length],
+      }));
+    const buffer = createSessionAnalysisBuffer();
+
+    samples.forEach(({ timestampMs, phase, frameQuality }, index) => {
+      const frame = { ...makeTrackingFrame(clock === "camera" ? timestampMs : timestampMs + 10_000), frameQuality };
+      const analysis = makeAnalysis(80, phase);
+      if (clock === "camera") recordFrame(buffer, frame, analysis);
+      else recordFrame(buffer, frame, analysis, timestampMs);
+
+      recordCue(buffer, {
+        signature: `cue-${index}`,
+        message: "Keep a steady tempo.",
+        severity: "warning",
+        source: "rule_engine",
+      }, timestampMs);
+      recordTelemetry(buffer, { timestampMs, type: "calibration_ready", message: "Tracking recovered." });
+    });
+
+    const result = workoutSessionInputSchema.parse({
+      clientSessionId: "00000000-0000-4000-8000-000000000001",
+      type: "strength",
+      sessionAnalysis: finalizeSessionAnalysis(buffer),
+    });
+    const expectedTimeline = samples
+      .filter(({ phase }, index) => phase !== samples[index - 1]?.phase)
+      .map(({ phase, roundedMs }) => ({ phase, timestampMs: roundedMs }));
+    const expectedCounts = Object.fromEntries(qualities.map((quality) => [
+      quality, samples.filter(({ frameQuality }) => frameQuality === quality).length,
+    ]));
+    const expectedTimes = samples.map(({ roundedMs }) => roundedMs);
+
+    expect(result.sessionAnalysis?.phaseHistory).toEqual(expectedTimeline);
+    expect(result.sessionAnalysis?.frameQualityStats).toEqual(expectedCounts);
+    expect(result.sessionAnalysis?.issueHistory.map(({ timestampMs }) => timestampMs)).toEqual(expectedTimes);
+    expect(result.sessionAnalysis?.telemetry.map(({ timestampMs }) => timestampMs)).toEqual(expectedTimes);
+  });
 });
