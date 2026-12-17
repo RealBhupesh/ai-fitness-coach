@@ -143,7 +143,11 @@ describe("pose exercise tracking", () => {
     expect(analysis.corrections.some((detail) => /hips centered|shifting/i.test(detail))).toBe(true);
   });
 
-  it("counts jumping jack reps correctly and is invariant to camera distance", () => {
+  it.each([
+    ["balanced", 0.99, 0.99],
+    ["left-dominant", 0.99, 0.89],
+    ["right-dominant", 0.89, 0.99],
+  ] as const)("counts jumping jacks at both distances with %s visibility", (_, leftVisibility, rightVisibility) => {
     function buildJjackFrame(isOpen: boolean, scale: number) {
       const landmarks = createLandmarks();
       const shoulderWidth = 0.2 * scale;
@@ -161,6 +165,11 @@ describe("pose exercise tracking", () => {
         landmarks[27] = { x: 0.5 - 0.25 * shoulderWidth, y: 0.8, visibility: 0.99 };
         landmarks[28] = { x: 0.5 + 0.25 * shoulderWidth, y: 0.8, visibility: 0.99 };
       }
+      // Keep each pose identical across cases; only swap which side has higher visibility.
+      for (const [left, right] of [[11, 12], [13, 14], [15, 16], [23, 24], [25, 26], [27, 28]]) {
+        landmarks[left].visibility = leftVisibility;
+        landmarks[right].visibility = rightVisibility;
+      }
       return landmarks;
     }
 
@@ -176,7 +185,6 @@ describe("pose exercise tracking", () => {
       ...Array.from({ length: 8 }, () => buildJjackFrame(false, 0.5)),
     ];
 
-    expect(countReps("jumping_jack", closeFrames)).toBe(1);
-    expect(countReps("jumping_jack", farFrames)).toBe(1);
+    expect([countReps("jumping_jack", closeFrames), countReps("jumping_jack", farFrames)]).toEqual([1, 1]);
   });
 });

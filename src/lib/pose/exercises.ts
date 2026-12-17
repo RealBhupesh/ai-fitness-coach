@@ -1018,8 +1018,6 @@ export function getPhaseForExercise(exerciseId: ExerciseId, input: Landmark[] | 
   const trackedShoulder = LM(landmarks, side === "left" ? 11 : 12);
   const trackedElbow = LM(landmarks, side === "left" ? 13 : 14);
   const trackedWrist = LM(landmarks, side === "left" ? 15 : 16);
-  const rightWrist = LM(landmarks, 16);
-  const rightAnkle = LM(landmarks, 28);
 
   if (exerciseId === "squat") {
     return getSquatRawPhase(landmarks, previousPhase);
@@ -1069,8 +1067,8 @@ export function getPhaseForExercise(exerciseId: ExerciseId, input: Landmark[] | 
 
   if (exerciseId === "jumping_jack") {
     const shoulderWidth = Math.max(distance(LM(landmarks, 11), LM(landmarks, 12)), 0.05);
-    const wristSpread = distance(trackedWrist, rightWrist) / shoulderWidth;
-    const ankleSpread = distance(trackedAnkle, rightAnkle) / shoulderWidth;
+    const wristSpread = distance(LM(landmarks, 15), LM(landmarks, 16)) / shoulderWidth;
+    const ankleSpread = distance(LM(landmarks, 27), LM(landmarks, 28)) / shoulderWidth;
     if (previousPhase === "open") {
       return wristSpread < 1.6 || ankleSpread < 1.1 ? "closing" : "open";
     }

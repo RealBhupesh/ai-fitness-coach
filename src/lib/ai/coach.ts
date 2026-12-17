@@ -832,7 +832,7 @@ export async function generateNutritionPlan(profile: AppUserProfile | null, opti
     return { plan, provider: "fallback" as const, model: "fallback" };
   }
 }
-function localSessionSummary(input: { sessionSummary: string; curlEvidence?: { totalReps: number; averageScore: number; reliabilityAverage: number; recurringFailedMetrics: string[] } }) {
+export function localSessionSummary(input: { curlEvidence?: { totalReps: number; averageScore: number; reliabilityAverage: number; recurringFailedMetrics: string[] } }) {
   const evidence = input.curlEvidence;
   return { summary: evidence ? `${evidence.totalReps} reps recorded; measured average score ${evidence.averageScore}/100. Tracking reliability ${evidence.reliabilityAverage}%.` : "Session recorded. Review measured scores and tracking limitations in your session report.", keyInsights: evidence?.recurringFailedMetrics.map(metric => `Recorded issue: ${metric}`) ?? [], nextSessionFocus: ["Use the camera setup guide and compare measured results in your next session."], techniqueScorecard: undefined, topMistakes: [], correctivePlan5Min: [], provider: "fallback" as const, model: "fallback" };
 }
