@@ -38,9 +38,11 @@ test("worker initializes with GPU disabled, transfers frames, and releases camer
 });
 
 type OverlayStage = "calibration" | "workout" | "paused" | "lost" | "recovered";
-type OverlaySample = { stage: OverlayStage; paints: number; joints: number };
+type OverlaySample = { stage: OverlayStage; paints: number; joints: number; repliedAt: number };
 type PreviewFixture = {
  frames: number;
+ initialized: number;
+
  tracks: MediaStreamTrack[];
  stage: OverlayStage;
  active: OverlaySample | undefined;
@@ -56,7 +58,7 @@ test("preview layout, PiP and minimization preserve capture and save on navigati
  const signup=await page.request.post("/api/auth/sign-up/email",{headers:{origin},data:{email:`preview-${crypto.randomUUID()}@example.test`,password:"Test-only-fitness-123!",name:"Preview Test"}});expect(signup.ok()).toBeTruthy();
  try {
   await page.addInitScript(()=>{
-   const state:PreviewFixture={frames:0,tracks:[],stage:"calibration",active:undefined,samples:[]};
+   const state:PreviewFixture={frames:0,initialized:0,tracks:[],stage:"calibration",active:undefined,samples:[]};
    (window as PreviewWindow).__previewCheck=state;
    const clearRect=CanvasRenderingContext2D.prototype.clearRect;
    CanvasRenderingContext2D.prototype.clearRect=function(x,y,width,height){
@@ -74,11 +76,14 @@ test("preview layout, PiP and minimization preserve capture and save on navigati
     constructor(url:string|URL,options?:WorkerOptions){if(!String(url).includes("/mediapipe/pose-worker.js"))return new NativeWorker(url,options) as any;}
     postMessage(message:any){
      message.bitmap?.close();
-     if(message.type==="init"){queueMicrotask(()=>this.onmessage?.({data:{id:message.id}}));return;}
+     if(message.type==="init"){
+      queueMicrotask(()=>{state.initialized++;this.onmessage?.({data:{id:message.id}});});
+      return;
+     }
      const landmarks=Array.from({length:33},()=>({x:0.5,y:0.15,z:0,visibility:0.99}));
      for(const [index,x,y] of [[11,.40,.30],[12,.60,.30],[13,.40,.44],[14,.60,.44],[15,.40,.61],[16,.60,.61],[23,.42,.52],[24,.58,.52],[25,.42,.72],[26,.58,.72],[27,.42,.90],[28,.58,.90],[29,.42,.92],[30,.58,.92],[31,.42,.94],[32,.58,.94]]){landmarks[index]={x,y,z:0,visibility:.99};}
      queueMicrotask(()=>{
-      const sample:OverlaySample={stage:state.stage,paints:0,joints:0};
+      const sample:OverlaySample={stage:state.stage,paints:0,joints:0,repliedAt:performance.now()};
       state.frames++;state.active=sample;state.samples.push(sample);
       if(state.samples.length>120)state.samples.shift();
       this.onmessage?.({data:{id:message.id,landmarks:sample.stage==="lost"?[]:landmarks,worldLandmarks:[],brightness:sample.stage==="paused"?0:120,latencyMs:2}});
@@ -129,5 +134,45 @@ test("preview layout, PiP and minimization preserve capture and save on navigati
   await expect(page).toHaveURL(/\/dashboard$/,{timeout:30000});
   await expect.poll(async()=>{const response=await page.request.get("/api/workouts");return (await response.json()).workouts?.length||0;},{timeout:30000}).toBe(1);
   await expect.poll(()=>page.evaluate(()=>(window as any).__previewCheck.tracks.every((track:MediaStreamTrack)=>track.readyState==="ended"))).toBe(true);
+ } catch (error) {
+  // Capture only synthetic timing and the setup status before account cleanup closes the page.
+  try {
+   const diagnostics=await page.evaluate(()=>{
+    const state=(window as PreviewWindow).__previewCheck;
+    const startControl=Array.from(document.querySelectorAll("button"))
+     .find(button=>/^(Finish calibration|Start session)$/.test(button.textContent?.trim() ?? ""));
+    const card=startControl?.closest('[data-slot="card"]');
+    const quality=Array.from(card?.querySelectorAll("p") ?? [])
+     .find(p=>p.textContent?.trim().startsWith("Camera:"));
+    const recent=state?.samples.slice(-24) ?? [];
+    const last=recent.at(-1);
+    const video=document.querySelector<HTMLVideoElement>('[data-testid="camera-preview"] video');
+    return {
+     heading:card?.querySelector('[data-slot="card-title"]')?.textContent?.trim(),
+     action:startControl?.textContent?.trim(),
+     disabled:startControl?.disabled,
+     readiness:quality?.textContent?.trim(),
+     cue:quality?.previousElementSibling?.textContent?.trim(),
+     displayFps:video?.parentElement?.parentElement?.textContent?.match(/\b\d+ FPS\b/)?.[0],
+     fixture:state ? {
+      stage:state.stage, initializations:state.initialized, replies:state.frames,
+      lastProgressMs:last ? Math.round(performance.now()-last.repliedAt) : null,
+      recentReplyGapsMs:recent.slice(1).map((sample,index)=>Math.round(sample.repliedAt-recent[index].repliedAt)),
+      recentPaints:recent.map(sample=>sample.paints),
+      recentJoints:recent.map(sample=>sample.joints),
+      tracks:state.tracks.map(track=>track.readyState),
+     } : null,
+     video:video ? {
+      readyState:video.readyState, currentTime:video.currentTime, paused:video.paused,
+      width:video.videoWidth, height:video.videoHeight, presented:video.getVideoPlaybackQuality()?.totalVideoFrames,
+     } : null,
+     hidden:document.hidden,
+    };
+   });
+   await test.info().attach("preview-readiness",{body:JSON.stringify(diagnostics,null,2),contentType:"application/json"});
+  } catch (diagnosticError) {
+   console.warn("Unable to capture synthetic preview diagnostics:",diagnosticError);
+  }
+  throw error;
  } finally {test.setTimeout(test.info().timeout+30000);const cleanup=page.request;await page.close();await cleanup.delete("/api/account",{headers:{origin},data:{confirmation:"DELETE"}});}
 });
