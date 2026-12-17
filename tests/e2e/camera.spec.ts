@@ -1,4 +1,16 @@
-import { expect,test } from "@playwright/test";
+import { writeFile } from "node:fs/promises";
+import { expect,test,type TestInfo } from "@playwright/test";
+
+async function attachSyntheticCameraDiagnostics(
+ info: TestInfo,
+ name: "camera-state" | "preview-readiness",
+ payload: object,
+) {
+ const path=info.outputPath(`${name}.json`);
+ await writeFile(path,JSON.stringify(payload,null,2),"utf8");
+ await info.attach(name,{path,contentType:"application/json"});
+}
+
 test.use({launchOptions:{args:["--use-fake-device-for-media-stream","--use-fake-ui-for-media-stream","--disable-gpu"]},permissions:["camera"],trace:"off"});
 test("worker initializes with GPU disabled, transfers frames, and releases camera",async({page,baseURL})=>{
  test.skip(process.env.E2E_REAL_DATABASE!=="true"||!!process.env.PLAYWRIGHT_USE_BUILD,"Requires isolated database and local auth");
@@ -29,9 +41,10 @@ test("worker initializes with GPU disabled, transfers frames, and releases camer
   expect(await page.evaluate(()=>(window as any).__cameraCheck.tracks.length)).toBeGreaterThan(0);
   await expect.poll(()=>page.evaluate(()=>(window as any).__cameraCheck.tracks.every((t:MediaStreamTrack)=>t.readyState==="ended"))).toBe(true);
  } finally {
-  await test.info().attach("camera-state",{body:JSON.stringify(await page.evaluate(()=>{
+  const diagnostics=await page.evaluate(()=>{
    const s=(window as any).__cameraCheck;const video=document.querySelector("video");return {initialized:s?.initialized,frames:s?.frames,error:s?.error,inFlight:s?.inFlight,maxInFlight:s?.maxInFlight,tracks:s?.tracks.map((t:MediaStreamTrack)=>t.readyState),hidden:document.hidden,video:video?{paused:video.paused,time:video.currentTime,width:video.videoWidth}:null};
-  })),contentType:"application/json"});
+  });
+  await attachSyntheticCameraDiagnostics(test.info(),"camera-state",diagnostics);
   const cleanup=page.request;await page.close();
   await cleanup.delete("/api/account",{headers:{origin},data:{confirmation:"DELETE"}});
  }
@@ -169,7 +182,7 @@ test("preview layout, PiP and minimization preserve capture and save on navigati
      hidden:document.hidden,
     };
    });
-   await test.info().attach("preview-readiness",{body:JSON.stringify(diagnostics,null,2),contentType:"application/json"});
+   await attachSyntheticCameraDiagnostics(test.info(),"preview-readiness",diagnostics);
   } catch (diagnosticError) {
    console.warn("Unable to capture synthetic preview diagnostics:",diagnosticError);
   }
