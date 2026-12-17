@@ -21,15 +21,73 @@ test("worker initializes with GPU disabled, transfers frames, and releases camer
  page.on("console",message=>{if(message.type()==="error" && /worker|mediapipe|wasm/i.test(message.text()))console.log("camera console error:",message.text().slice(0,300));});
  try {
   await page.addInitScript(()=>{
-   const state={initialized:false,frames:0,error:"",inFlight:0,maxInFlight:0,tracks:[] as MediaStreamTrack[]};
+   const timeline: Array<{ name:string; ms:number }>=[];
+   const seen=new Set<string>();
+   const mark=(name:string)=>{
+    if(seen.has(name)||timeline.length>=22)return;
+    seen.add(name);
+    timeline.push({name,ms:Math.round(performance.now())});
+   };
+   const state={initialized:false,frames:0,error:"",inFlight:0,maxInFlight:0,tracks:[] as MediaStreamTrack[],timeline};
    (window as any).__cameraCheck=state;
+   const allowlistedToasts=[
+    ["Pose model timed out.", "app-model-timeout"],
+    ["Pose worker failed.", "app-worker-failed"],
+    ["Unable to send camera frame", "app-frame-send-failed"],
+    ["Pose analysis unavailable.", "app-analysis-unavailable"],
+   ];
+   new MutationObserver(records=>{
+    for(const mutation of records)for(const node of mutation.addedNodes){
+     if(!(node instanceof Element))continue;
+     const toasts=node.matches("[data-sonner-toast]")?[node]:node.querySelectorAll("[data-sonner-toast]");
+     for(const toast of toasts)for(const [text,code] of allowlistedToasts){
+      if(toast.textContent?.includes(text))mark(code);
+     }
+    }
+   }).observe(document,{childList:true,subtree:true});
    const NativeWorker=window.Worker;
    window.Worker=class extends NativeWorker {
-    constructor(url:string|URL,options?:WorkerOptions){super(url,options);this.addEventListener("error",event=>{state.error=`${event.message} at ${event.filename}:${event.lineno}`;});this.addEventListener("message",event=>{state.inFlight--;if(event.data.error)state.error=event.data.error;else if(event.data.landmarks)state.frames++;else state.initialized=true;});}
-    postMessage(message:any,transfer?:any){state.inFlight++;state.maxInFlight=Math.max(state.maxInFlight,state.inFlight);super.postMessage(message,transfer);}
+    private readonly isPoseWorker:boolean;
+    constructor(url:string|URL,options?:WorkerOptions){
+     super(url,options);
+     const isPoseWorker=this.isPoseWorker=String(url).includes("/mediapipe/pose-worker.js");
+     if(isPoseWorker)mark("worker-created");
+     this.addEventListener("error",event=>{
+      if(isPoseWorker)mark("worker-error-event");
+      state.error=`${event.message} at ${event.filename}:${event.lineno}`;
+     });
+     this.addEventListener("message",event=>{
+      state.inFlight--;
+      if(event.data.error){if(isPoseWorker)mark("worker-error-reply");state.error=event.data.error;}
+      else if(event.data.landmarks){if(isPoseWorker)mark("first-frame-reply");state.frames++;}
+      else{if(isPoseWorker)mark("worker-init-ack");state.initialized=true;}
+     });
+    }
+    postMessage(message:any,transfer?:any){
+     if(this.isPoseWorker&&message.type==="init")mark("worker-init-post");
+     if(this.isPoseWorker&&message.type==="frame")mark("first-frame-post");
+     state.inFlight++;
+     state.maxInFlight=Math.max(state.maxInFlight,state.inFlight);
+     super.postMessage(message,transfer);
+    }
+    terminate(){if(this.isPoseWorker)mark("worker-terminate");super.terminate();}
    };
    const getUserMedia=navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
-   navigator.mediaDevices.getUserMedia=async constraints=>{const stream=await getUserMedia(constraints);state.tracks.push(...stream.getTracks());return stream;};
+   navigator.mediaDevices.getUserMedia=async constraints=>{
+    mark("capture-request");
+    try {
+     const stream=await getUserMedia(constraints);
+     mark("capture-acquired");
+     const tracks=stream.getTracks();
+     state.tracks.push(...tracks);
+     for(const track of tracks){
+      track.addEventListener("ended",()=>mark("track-ended-event"));
+      const stop=track.stop.bind(track);
+      track.stop=()=>{mark("app-track-stop-called");stop();};
+     }
+     return stream;
+    } catch(error) {mark("capture-rejected");throw error;}
+   };
   });
   await page.goto("/coach/workout",{waitUntil:"domcontentloaded"});
   await page.getByRole("button",{name:"Enable camera",exact:true}).click();
@@ -42,7 +100,7 @@ test("worker initializes with GPU disabled, transfers frames, and releases camer
   await expect.poll(()=>page.evaluate(()=>(window as any).__cameraCheck.tracks.every((t:MediaStreamTrack)=>t.readyState==="ended"))).toBe(true);
  } finally {
   const diagnostics=await page.evaluate(()=>{
-   const s=(window as any).__cameraCheck;const video=document.querySelector("video");return {initialized:s?.initialized,frames:s?.frames,error:s?.error,inFlight:s?.inFlight,maxInFlight:s?.maxInFlight,tracks:s?.tracks.map((t:MediaStreamTrack)=>t.readyState),hidden:document.hidden,video:video?{paused:video.paused,time:video.currentTime,width:video.videoWidth}:null};
+   const s=(window as any).__cameraCheck;const video=document.querySelector("video");return {initialized:s?.initialized,frames:s?.frames,error:s?.error,inFlight:s?.inFlight,maxInFlight:s?.maxInFlight,timeline:s?.timeline,tracks:s?.tracks.map((t:MediaStreamTrack)=>t.readyState),hidden:document.hidden,video:video?{paused:video.paused,time:video.currentTime,width:video.videoWidth}:null};
   });
   await attachSyntheticCameraDiagnostics(test.info(),"camera-state",diagnostics);
   const cleanup=page.request;await page.close();
@@ -51,11 +109,11 @@ test("worker initializes with GPU disabled, transfers frames, and releases camer
 });
 
 type OverlayStage = "calibration" | "workout" | "paused" | "lost" | "recovered";
-type OverlaySample = { stage: OverlayStage; paints: number; joints: number; repliedAt: number };
+type OverlaySample = { stage: OverlayStage; paints: number; joints: number; repliedAt: number; controllerAt: number | null };
 type PreviewFixture = {
  frames: number;
  initialized: number;
-
+ calibrationCadence: { lastAt: number | null; intervals: number; below15: number; streak: number; longest: number };
  tracks: MediaStreamTrack[];
  stage: OverlayStage;
  active: OverlaySample | undefined;
@@ -71,7 +129,7 @@ test("preview layout, PiP and minimization preserve capture and save on navigati
  const signup=await page.request.post("/api/auth/sign-up/email",{headers:{origin},data:{email:`preview-${crypto.randomUUID()}@example.test`,password:"Test-only-fitness-123!",name:"Preview Test"}});expect(signup.ok()).toBeTruthy();
  try {
   await page.addInitScript(()=>{
-   const state:PreviewFixture={frames:0,initialized:0,tracks:[],stage:"calibration",active:undefined,samples:[]};
+   const state:PreviewFixture={frames:0,initialized:0,calibrationCadence:{lastAt:null,intervals:0,below15:0,streak:0,longest:0},tracks:[],stage:"calibration",active:undefined,samples:[]};
    (window as PreviewWindow).__previewCheck=state;
    const clearRect=CanvasRenderingContext2D.prototype.clearRect;
    CanvasRenderingContext2D.prototype.clearRect=function(x,y,width,height){
@@ -96,7 +154,18 @@ test("preview layout, PiP and minimization preserve capture and save on navigati
      const landmarks=Array.from({length:33},()=>({x:0.5,y:0.15,z:0,visibility:0.99}));
      for(const [index,x,y] of [[11,.40,.30],[12,.60,.30],[13,.40,.44],[14,.60,.44],[15,.40,.61],[16,.60,.61],[23,.42,.52],[24,.58,.52],[25,.42,.72],[26,.58,.72],[27,.42,.90],[28,.58,.90],[29,.42,.92],[30,.58,.92],[31,.42,.94],[32,.58,.94]]){landmarks[index]={x,y,z:0,visibility:.99};}
      queueMicrotask(()=>{
-      const sample:OverlaySample={stage:state.stage,paints:0,joints:0,repliedAt:performance.now()};
+      const controllerAt=typeof message.timestampMs==="number"&&Number.isFinite(message.timestampMs)?message.timestampMs:null;
+      if(state.stage==="calibration"&&controllerAt!==null){
+       const cadence=state.calibrationCadence;
+       const gap=cadence.lastAt===null?null:controllerAt-cadence.lastAt;
+       if(gap!==null&&gap>0){
+        cadence.intervals++;
+        if(Math.round(1000/Math.max(1,gap))<15){cadence.below15++;cadence.streak=0;}
+        else{cadence.streak++;cadence.longest=Math.max(cadence.longest,cadence.streak);}
+       }
+       cadence.lastAt=controllerAt;
+      }
+      const sample:OverlaySample={stage:state.stage,paints:0,joints:0,repliedAt:performance.now(),controllerAt};
       state.frames++;state.active=sample;state.samples.push(sample);
       if(state.samples.length>120)state.samples.shift();
       this.onmessage?.({data:{id:message.id,landmarks:sample.stage==="lost"?[]:landmarks,worldLandmarks:[],brightness:sample.stage==="paused"?0:120,latencyMs:2}});
@@ -171,6 +240,11 @@ test("preview layout, PiP and minimization preserve capture and save on navigati
       stage:state.stage, initializations:state.initialized, replies:state.frames,
       lastProgressMs:last ? Math.round(performance.now()-last.repliedAt) : null,
       recentReplyGapsMs:recent.slice(1).map((sample,index)=>Math.round(sample.repliedAt-recent[index].repliedAt)),
+      recentControllerGapsMs:recent.slice(1).map((sample,index)=>{
+       const previous=recent[index].controllerAt;
+       return sample.controllerAt===null||previous===null?null:Math.round(sample.controllerAt-previous);
+      }),
+      calibrationCadence:state.calibrationCadence,
       recentPaints:recent.map(sample=>sample.paints),
       recentJoints:recent.map(sample=>sample.joints),
       tracks:state.tracks.map(track=>track.readyState),
