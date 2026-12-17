@@ -2,6 +2,7 @@ import { getFailoverClient } from "@/lib/ai/transport";
 import { validateWorkoutPlan, validateNutritionPlan } from "@/lib/ai/plan-validation";
 import { ApiError } from "@/lib/server/api";
 import type { AppUserProfile } from "@/lib/app-types";
+import type { ExerciseId } from "@/lib/pose/types";
 import { getAiProviderStatus, resolveAiProviderConfig, sanitizeAiError } from "@/lib/ai/provider";
 import { buildFallbackNutritionPlan, buildFallbackWorkoutPlan } from "@/lib/server/app-data";
 
@@ -700,6 +701,19 @@ ${input.sessionSummary}`;
   };
 }
 
+const LIVE_COACH_METRICS: Record<ExerciseId, readonly string[]> = {
+  squat: ["Depth", "Knee Tracking", "Torso Stack", "Hip Centering", "Symmetry", "Shoulder Stability"],
+  bicep_curl: ["Top Finish", "Bottom Extension", "Elbow Path", "Shoulder Stability", "Torso Stability", "Wrist Stack", "Symmetry"],
+  dance_basic: ["Frame Width", "Arm Range", "Torso Stability", "Knee Bounce", "Tempo Timing", "Symmetry"],
+  pushup: ["Depth", "Body Line", "Shoulder Stack", "Hip Stability"],
+  lunge: ["Front Knee", "Torso Stack", "Hip Level", "Leg Balance"],
+  jumping_jack: ["Arm Reach", "Foot Width", "Timing Sync", "Landing Control", "Symmetry"],
+  plank: ["Body Line", "Shoulder Stack", "Hip Level", "Neck Position"],
+  warrior: ["Front Knee", "Arm Line", "Stability"],
+};
+
+const LIVE_COACH_SAFETY_FLAG = /\b(?:pain\w*|injur\w*|unsafe|stop|collapse|valgus|dizz\w*|numb\w*|contraindicat\w*)\b/i;
+
 export async function generateCoachFeedback(input: {
   profile: AppUserProfile | null;
   signal?: AbortSignal;
@@ -724,50 +738,42 @@ export async function generateCoachFeedback(input: {
   };
   recentCueHistory?: Array<{ message: string; severity: "critical" | "warning" | "info"; source: "rule_engine" | "llm_coach" | "system"; timestamp: number }>;
 }) {
-  const clientInfo = getClient(input.signal);
-  const scoreSummary = input.recentScores
-    .map((score, index) => `Rep ${index + 1}: form ${score.form}, rom ${score.rom}, tempo ${score.tempo}, safety ${score.safety}`)
-    .join("\n");
-  const metricSummary = input.currentMetrics
-    .map((metric) => `${metric.name}: ${metric.score}/100 (${metric.detail}${metric.target ? `, target ${metric.target}` : ""}${typeof metric.value === "number" ? `, value ${metric.value}` : ""})`)
-    .join("\n");
-  const evidenceSummary = input.cueEvidence
-    ? [
-        input.cueEvidence.metricName ? `Metric: ${input.cueEvidence.metricName}` : "",
-        input.cueEvidence.side ? `Side: ${input.cueEvidence.side}` : "",
-        input.cueEvidence.phase ? `Phase: ${input.cueEvidence.phase}` : "",
-        typeof input.cueEvidence.score === "number" ? `Score: ${input.cueEvidence.score}/100` : "",
-        typeof input.cueEvidence.value === "number" ? `Value: ${input.cueEvidence.value}` : "",
-        input.cueEvidence.target ? `Target: ${input.cueEvidence.target}` : "",
-        typeof input.cueEvidence.confidence === "number" ? `Confidence: ${Math.round(input.cueEvidence.confidence * 100)}%` : "",
-      ]
-        .filter(Boolean)
-        .join("\n")
-    : "none";
-  const recentCueSummary = (input.recentCueHistory ?? [])
-    .map((cue) => `${Math.round(cue.timestamp / 1000)}s ${cue.severity}: ${cue.message}`)
-    .join("\n");
-  const isBicepCurl = input.exerciseType === "bicep_curl";
-  const isDance = input.exerciseType === "dance_basic";
-  const levelInstruction =
-    input.coachingLevel === "easy"
-      ? "Use a calm, non-irritating tone. Mention only the most important correction and include one positive anchor."
-      : input.coachingLevel === "hard"
-        ? "Be strict and precise. Judge elbow path, shoulder position, torso swing, wrist stack, range, symmetry, and tempo from the provided metrics."
-      : "Use balanced coaching: specific, short, and practical without sounding repetitive.";
-
+  // The saved profile and cue text can only suppress cloud use, never enter its prompt.
+  const profile = input.profile;
+  const flagged = Boolean(
+    profile?.injuries.some(value => value.trim()) ||
+    profile?.painPoints.some(value => value.trim()) ||
+    profile?.coachingConstraints.some(value => value.trim()) ||
+    profile?.profileType === "mobility_rehab" ||
+    input.currentIssues.some(issue => LIVE_COACH_SAFETY_FLAG.test(issue)) ||
+    input.recentCueHistory?.some(cue => cue.severity === "critical" || LIVE_COACH_SAFETY_FLAG.test(cue.message)) ||
+    (input.recentScores.at(-1)?.safety ?? 100) < 60
+  );
   const fallback = {
-    feedback:
-      input.currentIssues[0] ??
-      `Keep your ${input.exerciseType} reps smooth and controlled. Quality first, speed second.`,
-    priority: input.currentIssues.some((issue) => /pain|collapse|unsafe|valgus/i.test(issue)) ? "safety" : "form",
+    feedback: flagged
+      ? "Pause if movement feels uncomfortable and follow the on-device safety cues."
+      : "Use the on-device cues and adjust your setup if tracking is unclear.",
+    priority: flagged ? "safety" : "form",
     provider: "fallback" as const,
     model: "fallback",
   };
+  if (flagged || !profile?.onboardingCompleted || input.triggerReason !== "manual") return fallback;
+  // Visibility is a floor for using the measurements, not a safety or calibration verdict.
+  if (typeof input.confidence !== "number" || input.confidence < 0.66 || input.confidence > 1 || !Number.isFinite(input.confidence)) return fallback;
+  if (!Object.prototype.hasOwnProperty.call(LIVE_COACH_METRICS, input.exerciseType)) return fallback;
 
-  if (!clientInfo) {
-    return fallback;
-  }
+  const exercise = input.exerciseType as ExerciseId;
+  const metrics = LIVE_COACH_METRICS[exercise].flatMap(name => {
+    const score = input.currentMetrics.find(metric => metric.name === name)?.score;
+    return typeof score === "number" && Number.isFinite(score) && score >= 0 && score <= 100
+      ? [{ name, score: Math.round(score) }]
+      : [];
+  }).sort((a, b) => a.score - b.score);
+  if (!metrics.length) return fallback;
+  const style = input.coachingLevel === "easy" ? "gentle" : input.coachingLevel === "hard" ? "direct" : "neutral";
+
+  const clientInfo = getClient(input.signal);
+  if (!clientInfo) return fallback;
 
   try {
     const completion = await clientInfo.client.chat.completions.create({
@@ -777,48 +783,15 @@ export async function generateCoachFeedback(input: {
       messages: [
         {
           role: "system",
-          content: isBicepCurl
-            ? `You are an expert strength coach focused on highly accurate bicep curl feedback.
-Return exactly one short coaching cue (max 22 words).
-Coach level: ${input.coachingLevel ?? "normal"}. ${levelInstruction}
-Prioritize in order: injury risk -> elbow path -> shoulder shrug -> torso swing -> wrist stack -> range of motion -> symmetry.
-Name the exact body part and exact mechanic that is failing.
-Prefer language like: "left elbow drifting", "both shoulders shrugging", "right wrist folding", "torso swinging", "soft lockout", "full extension", "finish the squeeze".
-If the cue is good news, be specific about what is clean.
-Never be generic.
-If issueSignature indicates the same mechanic as before, keep the same mechanic focus instead of inventing a new cue.`
-            : isDance
-              ? `You are an expert dance coach focused on precise posture and timing feedback.
-Return exactly one short coaching cue (max 22 words).
-Prioritize in order: injury risk -> knees locking -> torso leaning -> shoulder or hip tilt -> frame width -> arm height mismatch -> beat timing.
-Name the exact body part and exact mechanic that is failing.
-Prefer language like: "left wrist dropping", "hips tilting right", "knees locking", "torso leaning left", "late to the hit", "hold the frame wider".
-If the cue is good news, be specific about what is clean.
-Never be generic.
-If issueSignature indicates the same mechanic as before, keep the same mechanic focus instead of inventing a new cue.`
-              : "You are a real-time workout coach. Respond with one short coaching cue. If an issue is safety-related, lead with safety and keep it direct.",
+          content: "Give one brief observation about the supplied movement metrics and one conservative form cue, in at most 22 words. The scores do not establish readiness or safety. Do not diagnose, assess symptoms, suggest new exercises, or direct higher load, speed, range, or intensity. If evidence is unclear, defer to the on-device cues.",
         },
         {
           role: "user",
-          content: `Exercise: ${input.exerciseType}
-Coach level: ${input.coachingLevel ?? "normal"}
-Reps so far: ${input.repsSoFar}
-Current phase: ${input.phase ?? "unknown"}
-Tracking confidence: ${typeof input.confidence === "number" ? `${Math.round(input.confidence * 100)}%` : "unknown"}
-Issue signature: ${input.issueSignature ?? "none"}
-Trigger reason: ${input.triggerReason ?? "manual"}
-Current issues: ${input.currentIssues.join(", ") || "none"}
-Current metrics:
-${metricSummary || "none"}
-Selected rule evidence:
-${evidenceSummary}
-Recent emitted cues:
-${recentCueSummary || "none"}
-Recent scores:
-${scoreSummary}
-
-Profile:
-${profileContext(input.profile)}`,
+          content: [
+            `Exercise: ${exercise}`,
+            `Tone: ${style}`,
+            ...metrics.slice(0, 2).map(({ name, score }) => `${name}: ${score}/100`),
+          ].join("\n"),
         },
       ],
     });
