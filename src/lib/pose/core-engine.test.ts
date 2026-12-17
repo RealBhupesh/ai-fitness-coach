@@ -269,6 +269,40 @@ describe("pose core engine", () => {
     expect(result.aiGuidance?.grounding.context).toContain("calibrated to this athlete");
   });
 
+  it("keeps the last calibration and trend on pause, then resumes without recounting", () => {
+    const engine = createPoseCoreEngine({ exerciseId: "squat", guidanceMode: "ai" });
+    const sequence = ["top", "top", "mid", "mid", "bottom", "bottom", "mid", "mid", "top", "top"] as const;
+    const frames = Array.from({ length: 18 }, (_, index) =>
+      trackingFrame({
+        exerciseId: "squat",
+        landmarks: withSquatPose(sequence[index] ?? "top"),
+        timestampMs: index * 160,
+      }),
+    );
+    const last = frames.map((frame) => engine.processFrame(frame)).at(-1);
+    expect(last?.repCount).toBe(1);
+    expect(last?.aiGuidance?.grounding.calibration).toMatchObject({ ready: true, samples: 18 });
+
+    const interrupted = engine.processFrame(trackingFrame({
+      exerciseId: "squat", landmarks: withSquatPose("top"), timestampMs: 18 * 160, frameQuality: "partial_body",
+    }));
+    expect(interrupted).toMatchObject({ paused: true, repCount: 1, repCompleted: false, score: 0 });
+    expect(interrupted.aiGuidance?.grounding.calibration).toEqual(last?.aiGuidance?.grounding.calibration);
+    expect(interrupted.aiGuidance?.grounding.trend).toEqual(last?.aiGuidance?.grounding.trend);
+
+    const resumed = engine.processFrame(trackingFrame({
+      exerciseId: "squat", landmarks: withSquatPose("top"), timestampMs: 19 * 160,
+    }));
+    expect(resumed).toMatchObject({ paused: false, repCount: 1, repCompleted: false });
+    expect(resumed.aiGuidance?.grounding.calibration).toMatchObject({ ready: false, samples: 1 });
+
+    const afterGap = engine.processFrame(trackingFrame({
+      exerciseId: "squat", landmarks: withSquatPose("top"), timestampMs: 19 * 160 + 1001, frameQuality: "partial_body",
+    }));
+    expect(afterGap).toMatchObject({ paused: true, repCount: 1, repCompleted: false });
+    expect(afterGap.aiGuidance?.grounding.calibration).toMatchObject({ ready: false, samples: 0 });
+  });
+
   it("escalates repeated measured mistakes instead of returning a generic cue", () => {
     const engine = createPoseCoreEngine({ exerciseId: "squat", guidanceMode: "ai", scoringStrictness: "trainer" });
 

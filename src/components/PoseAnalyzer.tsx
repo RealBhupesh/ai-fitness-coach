@@ -937,7 +937,11 @@ export default function PoseAnalyzer({ mode = "workout" }: Props) {
     const currentId = exerciseIdRef.current;
     const currentExercise = exerciseRef.current;
     const learned = trackingFrame ? postureModel.predict({ timestampMs: trackingFrame.timestampMs, landmarks: trackingFrame.analysisLandmarks ?? trackingFrame.smoothedLandmarks }) : null;
-    runDrawLoop(trackingFrame?.smoothedLandmarks ?? null, analysisRef.current.overall, currentId, analysisRef.current);
+    // The final calibration or analysis paint overwrites this 2D preview in the same callback.
+    // Keep the 3D path's existing updates, including its per-draw scene animation.
+    if (hudMode === "3d" || !trackingFrame?.smoothedLandmarks?.length) {
+      runDrawLoop(trackingFrame?.smoothedLandmarks ?? null, analysisRef.current.overall, currentId, analysisRef.current);
+    }
 
     if (!trackingFrame?.smoothedLandmarks?.length) {
       trackingFrameRef.current = null;
@@ -1017,6 +1021,9 @@ export default function PoseAnalyzer({ mode = "workout" }: Props) {
     const pauseReason = shouldPauseScoring ? `${gate.message} Rep counting is paused until tracking recovers.` : null;
     setTrackingPausedReason(pauseReason);
     if (shouldPauseScoring) {
+      if (hudMode === "2d") {
+        runDrawLoop(trackingFrame.smoothedLandmarks, analysisRef.current.overall, currentId, analysisRef.current);
+      }
       phaseTrackerRef.current = createPhaseTrackerState();
       setCalibrationHoldProgress(0);
       calibrationHoldFramesRef.current = 0;

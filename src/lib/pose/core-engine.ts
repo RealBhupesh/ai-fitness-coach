@@ -516,10 +516,10 @@ export function createPoseCoreEngine(options: PoseCoreEngineOptions) {
         phaseState = createPhaseTrackerState(frame.timestampMs); currentRepFrames = []; currentRepStartedAt = null; calibrationFrames = []; landmarkWindow = [];
       }
       lastFrameTimestamp = frame.timestampMs;
-      const calibration = buildCalibration(calibrationFrames);
-      const trend = buildTrend(repMemory);
       const pauseReason = requiredTrackingReady(options.exerciseId, frame);
       if (pauseReason) {
+        const calibration = buildCalibration(calibrationFrames);
+        const trend = buildTrend(repMemory);
         phaseState = createPhaseTrackerState(frame.timestampMs); currentRepFrames = []; currentRepStartedAt = null; landmarkWindow = []; calibrationFrames = [];
         const priority = buildPriority({ correction: pauseReason, trend });
         const aiGuidance =

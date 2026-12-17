@@ -37,6 +37,17 @@ test("worker initializes with GPU disabled, transfers frames, and releases camer
  }
 });
 
+type OverlayStage = "calibration" | "workout" | "paused" | "lost" | "recovered";
+type OverlaySample = { stage: OverlayStage; paints: number; joints: number };
+type PreviewFixture = {
+ frames: number;
+ tracks: MediaStreamTrack[];
+ stage: OverlayStage;
+ active: OverlaySample | undefined;
+ samples: OverlaySample[];
+};
+type PreviewWindow = Window & typeof globalThis & { __previewCheck: PreviewFixture };
+
 // Synthetic geometry isolates preview lifecycle; it is not form-accuracy evidence.
 test("preview layout, PiP and minimization preserve capture and save on navigation",async({page,baseURL})=>{
  test.skip(process.env.E2E_REAL_DATABASE!=="true"||!!process.env.PLAYWRIGHT_USE_BUILD,"Requires isolated database and local auth");
@@ -45,7 +56,18 @@ test("preview layout, PiP and minimization preserve capture and save on navigati
  const signup=await page.request.post("/api/auth/sign-up/email",{headers:{origin},data:{email:`preview-${crypto.randomUUID()}@example.test`,password:"Test-only-fitness-123!",name:"Preview Test"}});expect(signup.ok()).toBeTruthy();
  try {
   await page.addInitScript(()=>{
-   const state={frames:0,tracks:[] as MediaStreamTrack[]};(window as any).__previewCheck=state;
+   const state:PreviewFixture={frames:0,tracks:[],stage:"calibration",active:undefined,samples:[]};
+   (window as PreviewWindow).__previewCheck=state;
+   const clearRect=CanvasRenderingContext2D.prototype.clearRect;
+   CanvasRenderingContext2D.prototype.clearRect=function(x,y,width,height){
+    if(this.canvas.dataset.testid==="pose-overlay" && state.active)state.active.paints++;
+    return clearRect.call(this,x,y,width,height);
+   };
+   const arc=CanvasRenderingContext2D.prototype.arc;
+   CanvasRenderingContext2D.prototype.arc=function(x,y,radius,start,end,counterclockwise){
+    if(this.canvas.dataset.testid==="pose-overlay" && state.active)state.active.joints++;
+    return arc.call(this,x,y,radius,start,end,counterclockwise);
+   };
    const NativeWorker=window.Worker;
    window.Worker=class {
     onmessage:((event:any)=>void)|null=null;onerror=null;
@@ -55,7 +77,12 @@ test("preview layout, PiP and minimization preserve capture and save on navigati
      if(message.type==="init"){queueMicrotask(()=>this.onmessage?.({data:{id:message.id}}));return;}
      const landmarks=Array.from({length:33},()=>({x:0.5,y:0.15,z:0,visibility:0.99}));
      for(const [index,x,y] of [[11,.40,.30],[12,.60,.30],[13,.40,.44],[14,.60,.44],[15,.40,.61],[16,.60,.61],[23,.42,.52],[24,.58,.52],[25,.42,.72],[26,.58,.72],[27,.42,.90],[28,.58,.90],[29,.42,.92],[30,.58,.92],[31,.42,.94],[32,.58,.94]]){landmarks[index]={x,y,z:0,visibility:.99};}
-     state.frames++;queueMicrotask(()=>this.onmessage?.({data:{id:message.id,landmarks,worldLandmarks:[],brightness:120,latencyMs:2}}));
+     queueMicrotask(()=>{
+      const sample:OverlaySample={stage:state.stage,paints:0,joints:0};
+      state.frames++;state.active=sample;state.samples.push(sample);
+      if(state.samples.length>120)state.samples.shift();
+      this.onmessage?.({data:{id:message.id,landmarks:sample.stage==="lost"?[]:landmarks,worldLandmarks:[],brightness:sample.stage==="paused"?0:120,latencyMs:2}});
+     });
     }
     terminate(){}
    } as any;
@@ -64,7 +91,23 @@ test("preview layout, PiP and minimization preserve capture and save on navigati
   });
   await page.goto("/coach/workout",{waitUntil:"domcontentloaded"});
   await page.getByRole("button",{name:"Enable camera",exact:true}).click();
-  const start=page.getByRole("button",{name:"Start session",exact:true});await expect(start).toBeEnabled({timeout:30000});await start.click();
+  const start=page.getByRole("button",{name:"Start session",exact:true});await expect(start).toBeEnabled({timeout:30000});
+  async function assertOverlay(stage:OverlayStage, expectJoints:boolean) {
+   const finished=()=>page.evaluate(stage=>(window as PreviewWindow).__previewCheck.samples
+    .filter(sample=>sample.stage===stage).slice(-4,-1),stage);
+   // Ignore the latest reply, which may not yet have reached the renderer.
+   await expect.poll(async()=>(await finished()).length).toBe(3);
+   for(const sample of await finished()){
+    expect(sample.paints).toBe(1);
+    expect(sample.joints>0).toBe(expectJoints);
+   }
+  }
+  async function setStage(stage:OverlayStage) {
+   await page.evaluate(stage=>{(window as PreviewWindow).__previewCheck.stage=stage;},stage);
+  }
+  await assertOverlay("calibration",true);
+  await start.click();await setStage("workout");
+  await assertOverlay("workout",true);
   const preview=page.getByTestId("camera-preview");
   await page.evaluate(()=>{(window as any).__previewVideo=document.querySelector("video");});
   await preview.getByRole("button",{name:"Layout",exact:true}).click();
@@ -76,7 +119,10 @@ test("preview layout, PiP and minimization preserve capture and save on navigati
   await expect.poll(()=>page.evaluate(()=>(window as any).__previewCheck.frames)).toBeGreaterThan(before+3);
   await page.getByRole("button",{name:"Restore camera",exact:true}).click();
   expect(await page.evaluate(()=>document.querySelector("video")===(window as any).__previewVideo)).toBe(true);
-  expect(await page.evaluate(()=>(window as any).__previewCheck.tracks.every((track:MediaStreamTrack)=>track.readyState==="live"))).toBe(true);
+  expect(await page.evaluate(()=>(window as PreviewWindow).__previewCheck.tracks.every(track=>track.readyState==="live"))).toBe(true);
+  await setStage("paused");await assertOverlay("paused",true);
+  await setStage("lost");await assertOverlay("lost",false);
+  await setStage("recovered");await assertOverlay("recovered",true);
   const saving=page.waitForResponse(response=>response.url().endsWith("/api/workouts")&&response.request().method()==="POST",{timeout:30000});
   await page.locator('a[href="/dashboard"]').first().click();
   const saved=await saving;expect(saved.ok(),await saved.text()).toBe(true);

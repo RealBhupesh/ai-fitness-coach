@@ -17,6 +17,8 @@ type CameraControllerOptions = {
   onReset?: () => void;
 };
 
+const FRAME_STALL_MS = 1000;
+
 const CAMERA_PROFILES: Record<CameraPreset, CameraProfile> = {
   desktop_hq: {
     preset: "desktop_hq",
@@ -62,6 +64,7 @@ export function createCameraController(options: CameraControllerOptions) {
   let running = false;
   let frameHandle: number | null = null;
   let animationHandle: number | null = null;
+  let frameStallTimer: ReturnType<typeof setTimeout> | null = null;
   let frameIndex = 0;
   let epoch = 0;
   let slowFrames = 0;
@@ -95,6 +98,30 @@ export function createCameraController(options: CameraControllerOptions) {
     }
   };
 
+  const clearFrameStallTimer = () => {
+    if (frameStallTimer !== null) clearTimeout(frameStallTimer);
+    frameStallTimer = null;
+  };
+
+  const reportFrameStall = () => {
+    if (stallReported) return;
+    stallReported = true;
+    lastTimestampMs = 0;
+    options.onReset?.();
+  };
+
+  function watchForVisibleFrame(scheduledEpoch: number) {
+    clearFrameStallTimer();
+    if (stallReported) return;
+    frameStallTimer = setTimeout(() => {
+      frameStallTimer = null;
+      if (!running || document.hidden || scheduledEpoch !== epoch) return;
+      // Preview mode can change while inference on the previous frame is finishing.
+      if (framePending) { watchForVisibleFrame(scheduledEpoch); return; }
+      reportFrameStall();
+    }, FRAME_STALL_MS);
+  }
+
   const scheduleFrame = () => {
     if (!running || document.hidden) return;
 
@@ -102,9 +129,12 @@ export function createCameraController(options: CameraControllerOptions) {
       const scheduledEpoch = epoch;
       frameHandle = video.requestVideoFrameCallback(async () => {
         if (!running || scheduledEpoch !== epoch) return;
+        frameHandle = null;
+        clearFrameStallTimer();
         await emitFrame(performance.now());
         if (scheduledEpoch === epoch) scheduleFrame();
       });
+      watchForVisibleFrame(scheduledEpoch);
       return;
     }
 
@@ -113,16 +143,15 @@ export function createCameraController(options: CameraControllerOptions) {
       if (!running || scheduledEpoch !== epoch) return;
       if (video.currentTime !== lastMediaTime && (!lastTimestampMs || now - lastTimestampMs >= 1000 / profile.frameRate)) {
         await emitFrame(now);
-      } else if (lastTimestampMs && now - lastTimestampMs > 1000 && !stallReported) {
-        stallReported = true;
-        lastTimestampMs = 0;
-        options.onReset?.();
+      } else if (lastTimestampMs && now - lastTimestampMs > FRAME_STALL_MS) {
+        reportFrameStall();
       }
       if (scheduledEpoch === epoch) scheduleFrame();
     });
   };
 
   const stopScheduling = () => {
+    clearFrameStallTimer();
     if (frameHandle !== null && typeof video.cancelVideoFrameCallback === "function") {
       video.cancelVideoFrameCallback(frameHandle);
       frameHandle = null;
